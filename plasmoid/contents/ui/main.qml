@@ -480,6 +480,39 @@ PlasmoidItem {
         });
     }
 
+    // Abandon the drag in flight: nothing is committed and everything goes back where it
+    // was. The DragHandler still owns the pointer until release, but updateDrag() and
+    // finishDrag() ignore it once `dragging` is false.
+    function cancelDrag() {
+        if (!dragging)
+            return;
+        const fromFolder = dragFromFolder;
+        const out = folderDragOut;
+        dragging = false;
+        cellDragging = false;
+        dragFromFolder = "";
+        dragKey = "";
+        dragFolderId = "";
+        mergeTimer.stop();
+        reorderTimer.stop();
+        mergeCandidate = -1;
+        mergeSlot = -1;
+        previewIndex = -1;
+        pendingIndex = -1;
+        folderDragIndex = -1;
+        unfoldUrl = "";
+        dragUrl = "";
+        dragDecoration = "";
+        layoutAnimOff.restart();               // cells glide back, then animation switches off
+        content.relayout();
+        if (fromFolder !== "" && out) {
+            // The folder had collapsed as the icon left it: grow it back with the app inside.
+            folderDragOut = false;
+            folderDragOutAnim.stop();
+            folderOpenAnim.restart();
+        }
+    }
+
     // Dropped onto an app (new folder in its place) or a folder (added to it).
     function mergeDrop(url, key, target, order) {
         const list = folderList.map(f => ({ id: f.id, name: f.name, apps: f.apps.filter(u => u !== url) }));
@@ -807,10 +840,12 @@ PlasmoidItem {
         keyEventProxy: (root.openFolderId !== "" && folderNameField.activeFocus)
                        ? folderNameField : searchField
         backgroundColor: "transparent"
-        // Escape unwinds one layer per press: the jiggling (and any drag), then the open
+        // Escape unwinds one layer per press: rearranging (drag + jiggle), then the open
         // folder, then the launchpad itself.
         onKeyEscapePressed: {
-            if (root.editMode) {
+            if (root.dragging || root.editMode) {
+                // Leaves rearranging entirely: a drag in flight is abandoned, the wiggle stops.
+                root.cancelDrag();
                 root.editMode = false;
                 root.armedItem = null;
             } else if (root.openFolderId !== "") {
