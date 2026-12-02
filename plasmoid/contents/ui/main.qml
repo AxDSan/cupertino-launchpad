@@ -551,6 +551,10 @@ PlasmoidItem {
     // Animated by default; immediate when the launchpad is hidden or after a drop.
     function closeFolder(immediate) {
         renameFocus = false;
+        // Leaving a folder ends jiggle mode too: one click outside it should stop the
+        // wiggle, rather than needing a second click on the home screen.
+        editMode = false;
+        armedItem = null;
         folderOpenAnim.stop();
         if (openFolderId === "")
             return;
@@ -1308,10 +1312,10 @@ PlasmoidItem {
                         // deeper shadow. Suppressed while the grid is being dragged.
                         HoverHandler {
                             id: hover
-                            enabled: root.gridInteractive
                         }
-                        readonly property bool popped: (hover.hovered && !pageDrag.active)
-                                                       || root.menuRow === cell.row
+                        readonly property bool popped: root.gridInteractive
+                                                       && (hover.hovered && !pageDrag.active
+                                                           || root.menuRow === cell.row)
                         // Drop target under a dragged icon swells; the picked-up icon dims.
                         readonly property bool dropHover: root.dragging && slot >= 0 && slot === root.mergeSlot
                         // The dragged app leaves a gap where it will land.
@@ -1404,10 +1408,11 @@ PlasmoidItem {
 
                         TapHandler {
                             id: tap
-                            enabled: root.gridInteractive
                             acceptedButtons: Qt.LeftButton
                             longPressThreshold: root.editMode ? 0.25 : 0.5
                             onTapped: {
+                                if (!root.gridInteractive)
+                                    return;
                                 root.uiTapHandled = true;
                                 root.allApps.trigger(cell.row, "", null);
                                 launchpad.visible = false;
@@ -1415,15 +1420,16 @@ PlasmoidItem {
                             // Press and hold picks the icon up (and starts jiggle mode); a
                             // plain drag still swipes pages.
                             onLongPressed: {
+                                if (!root.gridInteractive)
+                                    return;
                                 root.armedItem = cell;
                                 root.editMode = true;
                             }
                             onPressedChanged: if (!pressed) Qt.callLater(() => { if (!pageDrag.iconDrag) root.armedItem = null; })
                         }
                         TapHandler {
-                            enabled: root.gridInteractive
                             acceptedButtons: Qt.RightButton
-                            onTapped: eventPoint => root.openContextMenu(cell, eventPoint.position.x,
+                            onTapped: eventPoint => root.gridInteractive && root.openContextMenu(cell, eventPoint.position.x,
                                 eventPoint.position.y, cell.row, model.hasActionList ? model.actionList : [], model.url)
                         }
                     }
@@ -1475,9 +1481,9 @@ PlasmoidItem {
 
                         HoverHandler {
                             id: folderHover
-                            enabled: root.gridInteractive
                         }
-                        readonly property bool popped: folderHover.hovered && !pageDrag.active
+                        readonly property bool popped: root.gridInteractive && folderHover.hovered
+                                                       && !pageDrag.active
                         readonly property bool dropHover: root.dragging && slot >= 0 && slot === root.mergeSlot
                         opacity: root.dragging && root.dragFolderId === folderId ? 0 : 1
                         Behavior on opacity {
@@ -1628,23 +1634,25 @@ PlasmoidItem {
 
                         TapHandler {
                             id: folderTap
-                            enabled: root.gridInteractive
                             acceptedButtons: Qt.LeftButton
                             longPressThreshold: root.editMode ? 0.25 : 0.5
                             onTapped: {
+                                if (!root.gridInteractive)
+                                    return;
                                 root.uiTapHandled = true;
                                 root.openFolder(folderCell.folderId);
                             }
                             onLongPressed: {
+                                if (!root.gridInteractive)
+                                    return;
                                 root.armedItem = folderCell;
                                 root.editMode = true;
                             }
                             onPressedChanged: if (!pressed) Qt.callLater(() => { if (!pageDrag.iconDrag) root.armedItem = null; })
                         }
                         TapHandler {
-                            enabled: root.gridInteractive
                             acceptedButtons: Qt.RightButton
-                            onTapped: eventPoint => root.openFolderMenu(folderCell, eventPoint.position.x,
+                            onTapped: eventPoint => root.gridInteractive && root.openFolderMenu(folderCell, eventPoint.position.x,
                                 eventPoint.position.y, folderCell.folderId)
                         }
                     }
