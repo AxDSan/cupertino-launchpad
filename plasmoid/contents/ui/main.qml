@@ -807,13 +807,17 @@ PlasmoidItem {
         keyEventProxy: (root.openFolderId !== "" && folderNameField.activeFocus)
                        ? folderNameField : searchField
         backgroundColor: "transparent"
+        // Escape unwinds one layer per press: the jiggling (and any drag), then the open
+        // folder, then the launchpad itself.
         onKeyEscapePressed: {
-            if (root.openFolderId !== "")
-                root.closeFolder();
-            else if (root.editMode)
+            if (root.editMode) {
                 root.editMode = false;
-            else
+                root.armedItem = null;
+            } else if (root.openFolderId !== "") {
+                root.closeFolder();
+            } else {
                 launchpad.visible = false;
+            }
         }
 
         onVisibleChanged: {
