@@ -71,6 +71,12 @@ the folder animation and the performance work above are changes on top of it; th
 pristine upstream `main.qml` is kept in [`upstream/main.qml.orig`](upstream/main.qml.orig)
 for diffing.
 
+## Full desktop
+
+The rest of the look this widget belongs to — Plasma and GTK themes, window
+decorations, icons, cursors, Kvantum styles and the menubar + dock panel layout —
+lives in **[AxDSan/cupertino-desktop](https://github.com/AxDSan/cupertino-desktop)**.
+
 ## Companion: `extras/leenx-icons`
 
 A small utility that repairs the `.desktop` files written by the **Leenx Installer**,
