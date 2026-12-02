@@ -1,0 +1,51 @@
+#!/bin/sh
+# Leenx dispatcher: bare invocation launches the GUI, anything else goes to the CLI.
+set -e
+GUI="$HOME/.local/share/leenx/leenx_installer"
+CLI="$HOME/.local/share/leenx/leenx"
+
+if [ "$#" -eq 0 ]; then
+    if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+        echo "leenx: no graphical session detected (DISPLAY/WAYLAND_DISPLAY unset)." >&2
+        echo "       Use the CLI instead: leenx install <archive> | leenx list | leenx --help" >&2
+        exit 1
+    fi
+    exec "$GUI"
+fi
+
+# GUI passthrough for explicit flags; everything else → CLI.
+case "$1" in
+    --gui|-g|launch|open)
+        exec "$GUI"
+        ;;
+    --help|-h|help)
+        cat <<USAGE
+leenx — Leenx Installer CLI
+
+Usage:
+  leenx                             Launch the GUI
+  leenx --gui                       Launch the GUI explicitly
+  leenx install <archive>           Install an archive (.tar.gz, .zip, .AppImage, ...)
+  leenx list                        List installed apps
+  leenx uninstall <name|#>          Uninstall an app by name or list number
+  leenx uninstall <name|#> --force  Close the app if it is running, then uninstall
+  leenx --help                      Show this help
+
+Uninstalling removes the app directory, its .desktop launcher, and — for
+AppImage installs — the copy in ~/.local/bin.
+USAGE
+        exit 0
+        ;;
+esac
+
+# Leenx writes launchers without Icon=/StartupWMClass= and never installs the
+# icon the AppImage carries; repair each install once it finishes.
+if [ "$1" = "install" ]; then
+    rc=0
+    "$CLI" "$@" || rc=$?
+    if [ "$rc" -eq 0 ] && [ -x "$HOME/.local/bin/leenx-fix-icons" ]; then
+        "$HOME/.local/bin/leenx-fix-icons" --apply >/dev/null 2>&1 || true
+    fi
+    exit "$rc"
+fi
+exec "$CLI" "$@"

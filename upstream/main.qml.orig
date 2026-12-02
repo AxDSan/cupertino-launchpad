@@ -1,0 +1,573 @@
+import QtQuick
+import QtQuick.Controls as QQC2
+import QtQuick.Effects
+import QtQuick.Layouts
+import org.kde.plasma.plasmoid
+import org.kde.plasma.private.kicker as Kicker
+import org.kde.kirigami as Kirigami
+import org.kde.plasma.extras as PlasmaExtras
+
+PlasmoidItem {
+    id: root
+
+    // Light is the kit; dark is derived from the Cupertino token spec.
+    readonly property bool dark: Kirigami.Theme.backgroundColor.hsvValue < 0.5
+    readonly property color textColor: dark ? "#ECEDEF" : "#1F2328"
+    readonly property color secondaryColor: dark ? "#A1A6AF" : "#6B7280"
+    readonly property color tertiaryColor: dark ? "#6B7280" : "#A1A6AF"
+    readonly property color fieldColor: dark ? "#2F3237" : "#E9EAEE"
+    readonly property color overlayColor: dark ? "#1C1D20" : "#F6F7F8"
+    readonly property real overlayOpacity: dark ? 0.8 : 0.74
+
+    readonly property int cols: 7
+    readonly property int rows: 5
+    readonly property int perPage: cols * rows
+    readonly property int cellW: 132
+    readonly property int cellH: 112
+    readonly property int iconSize: 72
+
+    // The global shortcut emits Plasmoid.activated(); open the overlay instead of a popup.
+    activationTogglesExpanded: false
+    Connections {
+        target: Plasmoid
+        function onActivated() { launchpad.toggle(); }
+    }
+
+    compactRepresentation: MouseArea {
+        id: compactArea
+        hoverEnabled: true
+        Layout.minimumWidth: height
+        Layout.preferredWidth: height
+        onClicked: launchpad.toggle()
+
+        // Same footprint as the icontasks icons next to it in the dock.
+        Kirigami.Icon {
+            // Kirigami snaps icons to standard sizes (32/48/64) unless told not to; match the
+            // ~40px visible tiles that icontasks draws next to it.
+            roundToIconSize: false
+            anchors.centerIn: parent
+            anchors.verticalCenterOffset: -3
+            width: Math.round(Math.min(parent.width, parent.height) * 0.88)
+            height: width
+            source: "cupertino-launchpad"
+            active: compactArea.containsMouse
+        }
+    }
+
+    // Required by the applet contract when compactRepresentation is set; the overlay is a separate window.
+    fullRepresentation: Item {}
+    // Plasma may still expand the applet (shortcut/activation); never show the empty popup.
+    onExpandedChanged: () => { if (root.expanded) root.expanded = false; }
+
+    // RootModel row 0 is "All Applications" when every other top-level entry is off;
+    // showAllAppsCategorized: false makes it one flat alphabetical list (no letter sections).
+    Kicker.RootModel {
+        id: rootModel
+        autoPopulate: false
+        appletInterface: root
+        appNameFormat: 0
+        flat: true
+        sorted: true
+        showSeparators: false
+        showRootSeparator: false
+        showAllApps: true
+        showAllAppsCategorized: false
+        showTopLevelItems: false
+        showRecentApps: false
+        showRecentDocs: false
+        showRecentFolders: false
+        onRefreshed: root.allApps = rootModel.count > 0 ? rootModel.modelForRow(0) : null
+        Component.onCompleted: refresh()
+    }
+    property var allApps: null
+
+    // ---- Context menu -------------------------------------------------------------
+    // Built per right-click from the model's own action list (desktop-file jump-list
+    // actions, Pin to Task Manager, Add to Desktop, Edit Application, Uninstall, ...).
+    // PlasmaExtras.Menu is a QMenu, so it is drawn by the Kvantum kit menu style.
+    property int menuRow: -1          // cell kept "popped" while its menu is open
+    property PlasmaExtras.Menu contextMenu: null
+
+    function openContextMenu(cell: Item, x: real, y: real, row: int, actions: var, url: var): void {
+        if (contextMenu)
+            contextMenu.destroy();
+        contextMenu = menuComponent.createObject(root, { visualParent: cell });
+        // No section title: Kvantum draws QMenu sections as an empty row.
+        const items = [
+            { text: i18n("Open"), icon: "media-playback-start", actionId: "", actionArgument: null },
+            { text: i18n("Keep in Dock"), icon: "pin", actionId: "_cupertino_keep_in_dock", actionArgument: String(url) },
+            { type: "separator" },
+        ].concat(actions || []);
+        fillMenu(contextMenu, items, row);
+        menuRow = row;
+        contextMenu.open(x, y);
+    }
+
+    function fillMenu(menu, items, row): void {
+        items.forEach(actionItem => {
+            if (actionItem.subActions) {
+                const sub = submenuItemComponent.createObject(menu, { actionItem });
+                fillMenu(sub.submenu, actionItem.subActions, row);
+            } else {
+                menuItemComponent.createObject(menu, { actionItem, row });
+            }
+        });
+    }
+
+    function runAction(row: int, actionId: string, actionArgument: var): void {
+        if (actionId === "_cupertino_keep_in_dock") {
+            // Pins the .desktop entry as a launcher in the dock's task manager (same panel).
+            const path = String(actionArgument).replace(/^file:\/\//, "");
+            containmentInterface.addLauncher(root, Kicker.ContainmentInterface.TaskManager, path);
+            return;
+        }
+        // trigger() returns true when the action asks the launcher to close (launches do).
+        const close = root.allApps.trigger(row, actionId, actionArgument);
+        if (actionId === "" || close)
+            launchpad.visible = false;
+    }
+
+    // Not a singleton: methods are only callable on an instance.
+    Kicker.ContainmentInterface {
+        id: containmentInterface
+    }
+
+    Component {
+        id: menuComponent
+        PlasmaExtras.Menu {
+            onStatusChanged: {
+                if (status === PlasmaExtras.Menu.Closed)
+                    root.menuRow = -1;
+            }
+        }
+    }
+    Component {
+        id: menuItemComponent
+        PlasmaExtras.MenuItem {
+            required property var actionItem
+            required property int row
+            text: actionItem.text ?? ""
+            enabled: actionItem.type !== "title" && (actionItem.enabled ?? true)
+            separator: actionItem.type === "separator"
+            section: actionItem.type === "title"
+            icon: actionItem.icon ?? null
+            checkable: actionItem.checkable ?? false
+            checked: actionItem.checked ?? false
+            onClicked: root.runAction(row, actionItem.actionId ?? "", actionItem.actionArgument)
+        }
+    }
+    Component {
+        id: submenuItemComponent
+        PlasmaExtras.MenuItem {
+            id: submenuItem
+            required property var actionItem
+            text: actionItem.text ?? ""
+            icon: actionItem.icon ?? null
+            readonly property PlasmaExtras.Menu submenu: PlasmaExtras.Menu {
+                visualParent: submenuItem.action
+            }
+        }
+    }
+
+    Kicker.DashboardWindow {
+        id: launchpad
+        visualParent: root
+        keyEventProxy: searchField
+        backgroundColor: "transparent"
+        onKeyEscapePressed: launchpad.visible = false
+
+        onVisibleChanged: {
+            if (visible) {
+                searchField.clear();
+                content.page = 0;
+                content.settle(false);
+                searchField.forceActiveFocus();
+            }
+        }
+
+        // After each frame, load one more row of icons until every app is realised; the
+        // newly loaded icons schedule the next frame, so this walks through the grid
+        // without blocking the opening frame.
+        onFrameSwapped: {
+            if (visible && content.warmSlots < content.visibleCount)
+                content.warmSlots += root.cols;
+        }
+
+        mainItem: Item {
+            id: content
+            // DashboardWindow does not size mainItem; without this every page collapses to x=0.
+            anchors.fill: parent
+
+            property int visibleCount: 0
+            readonly property int pageCount: Math.max(1, Math.ceil(visibleCount / root.perPage))
+            readonly property int gridTop: Math.max(140, Math.round((height - root.rows * root.cellH) / 2) - 16)
+            property int page: 0
+
+            // Rasterising every app icon (Kirigami.Icon does it on source change, whether
+            // or not the item is visible) before the first frame took ~1 s with a few
+            // hundred apps. Icons load when their page is on screen, or row by row after
+            // the overlay is up (warmSlots); once loaded they stay loaded for later opens.
+            readonly property real pagePos: -strip.x / Math.max(1, width)
+            readonly property int firstShown: Math.floor(pagePos)
+            readonly property int lastShown: Math.ceil(pagePos)
+            property int warmSlots: 0
+
+            function setPage(p) {
+                page = Math.max(0, Math.min(p, pageCount - 1));
+            }
+
+            // Strip position is driven imperatively so a released drag glides on from wherever
+            // the pointer left it instead of jumping back to a binding.
+            function settle(animated = true) {
+                const to = -page * width;
+                slide.stop();
+                if (!animated || !launchpad.visible) {
+                    strip.x = to;
+                    return;
+                }
+                const dist = Math.abs(strip.x - to);
+                if (dist < 0.5) {
+                    strip.x = to;
+                    return;
+                }
+                // Longer travel takes a little longer; a short remaining hop stays snappy.
+                slide.duration = Math.round(Math.max(200, Math.min(460, dist / Math.max(1, width) * 520)));
+                slide.to = to;
+                slide.start();
+            }
+
+            onPageChanged: settle()
+            onWidthChanged: settle(false)
+            Component.onCompleted: settle(false)
+
+            NumberAnimation {
+                id: slide
+                target: strip
+                property: "x"
+                easing.type: Easing.OutCubic
+            }
+
+            // Assigns each visible app a sequential slot (live filtering by name); hidden apps get slot -1.
+            function relayout() {
+                const q = searchField.text.trim().toLowerCase();
+                let s = 0;
+                for (let i = 0; i < apps.count; ++i) {
+                    const d = apps.itemAt(i);
+                    if (!d)
+                        continue;
+                    d.slot = (q === "" || d.name.toLowerCase().indexOf(q) !== -1) ? s++ : -1;
+                }
+                visibleCount = s;
+                if (page >= pageCount)
+                    page = pageCount - 1;
+            }
+
+            function launchFirst() {
+                for (let i = 0; i < apps.count; ++i) {
+                    const d = apps.itemAt(i);
+                    if (d && d.slot === 0) {
+                        root.allApps.trigger(d.row, "", null);
+                        launchpad.visible = false;
+                        return;
+                    }
+                }
+            }
+
+            // Background: a plain click on empty space closes. Icon cells sit above it and
+            // handle their own taps; a drag cancels both taps (DragThreshold policy).
+            Rectangle {
+                anchors.fill: parent
+                color: root.overlayColor
+                opacity: root.overlayOpacity
+
+                TapHandler {
+                    onTapped: launchpad.visible = false
+                }
+            }
+
+            // Paging by drag: the strip tracks the pointer 1:1 (rubber-banding past the ends),
+            // and on release glides from that exact spot to the chosen page. Lives on the
+            // content item so a drag that starts on an icon still pages (the icon's
+            // TapHandler only holds a passive grab and gives way past the threshold).
+            DragHandler {
+                id: pageDrag
+                property real startX: 0
+                property int startPage: 0
+                property real dx: 0
+                property real vx: 0
+                target: null
+                xAxis.enabled: true
+                yAxis.enabled: false
+                grabPermissions: PointerHandler.CanTakeOverFromHandlersOfDifferentType
+                                 | PointerHandler.CanTakeOverFromItems
+                onTranslationChanged: {
+                    if (!active)
+                        return;
+                    dx = translation.x;
+                    vx = centroid.velocity.x;
+                    const minX = -(content.pageCount - 1) * content.width;
+                    let x = startX + dx;
+                    if (x > 0)
+                        x = x / 3;
+                    else if (x < minX)
+                        x = minX + (x - minX) / 3;
+                    strip.x = x;
+                }
+                onActiveChanged: {
+                    if (active) {
+                        slide.stop();
+                        startX = strip.x;
+                        startPage = content.page;
+                        dx = 0;
+                        vx = 0;
+                        return;
+                    }
+                    // translation is already reset here, so use the tracked dx/vx.
+                    const flick = Math.abs(vx) > 500;
+                    let target = startPage;
+                    if (dx < -content.width * 0.18 || (flick && vx < 0 && dx < -12))
+                        target = startPage + 1;
+                    else if (dx > content.width * 0.18 || (flick && vx > 0 && dx > 12))
+                        target = startPage - 1;
+                    const before = content.page;
+                    content.setPage(target);
+                    if (content.page === before)
+                        content.settle(); // same page: glide back from the release point
+                }
+            }
+
+            // Mouse wheel, touchpad two-finger scroll (vertical or horizontal). Touchpads send
+            // many tiny deltas, so accumulate to one notch and ignore the inertial tail.
+            WheelHandler {
+                id: wheel
+                property real acc: 0
+                property bool locked: false
+                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                onWheel: event => {
+                    let d = Math.abs(event.angleDelta.x) > Math.abs(event.angleDelta.y)
+                            ? event.angleDelta.x : event.angleDelta.y;
+                    if (d === 0)
+                        d = (Math.abs(event.pixelDelta.x) > Math.abs(event.pixelDelta.y)
+                             ? event.pixelDelta.x : event.pixelDelta.y) * 2;
+                    wheelIdle.restart();
+                    if (locked)
+                        return;
+                    acc += d;
+                    if (Math.abs(acc) >= 120) {
+                        content.setPage(content.page + (acc < 0 ? 1 : -1));
+                        acc = 0;
+                        locked = true;
+                    }
+                }
+            }
+            Timer {
+                id: wheelIdle
+                interval: 220
+                onTriggered: {
+                    wheel.acc = 0;
+                    wheel.locked = false;
+                }
+            }
+
+            QQC2.TextField {
+                id: searchField
+                x: Math.round((content.width - width) / 2)
+                y: 64
+                width: 280
+                height: 32
+                placeholderText: i18n("Search")
+                color: root.textColor
+                placeholderTextColor: root.tertiaryColor
+                font.pixelSize: 13
+                leftPadding: 34
+                rightPadding: 12
+                verticalAlignment: TextInput.AlignVCenter
+                background: Rectangle {
+                    radius: 8
+                    color: root.fieldColor
+                    Kirigami.Icon {
+                        x: 12
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 14
+                        height: 14
+                        source: "search"
+                        color: root.secondaryColor
+                    }
+                }
+                onTextChanged: {
+                    content.page = 0;
+                    content.relayout();
+                }
+                onAccepted: content.launchFirst()
+                // All keys arrive here (keyEventProxy). With an empty query, ←/→ and
+                // PgUp/PgDn page; otherwise they move the text cursor as usual.
+                Keys.onPressed: event => {
+                    const empty = text.length === 0;
+                    if ((event.key === Qt.Key_Right && empty) || event.key === Qt.Key_PageDown) {
+                        content.setPage(content.page + 1);
+                        event.accepted = true;
+                    } else if ((event.key === Qt.Key_Left && empty) || event.key === Qt.Key_PageUp) {
+                        content.setPage(content.page - 1);
+                        event.accepted = true;
+                    }
+                }
+            }
+
+            // Pages slide as one strip; each app cell is placed by its slot.
+            Item {
+                id: strip
+                width: content.width
+                height: content.height
+                // x is owned by content.settle()/pageDrag (no binding, see above).
+                Behavior on opacity {
+                    NumberAnimation {
+                        duration: 180
+                    }
+                }
+                Behavior on scale {
+                    NumberAnimation {
+                        duration: 220
+                        easing.type: Easing.OutCubic
+                    }
+                }
+
+                Repeater {
+                    id: apps
+                    model: root.allApps
+                    onCountChanged: Qt.callLater(content.relayout)
+
+                    delegate: Item {
+                        id: cell
+                        property int slot: -1
+                        readonly property int row: index
+                        readonly property string name: model.display ?? ""
+                        readonly property int pageIdx: slot < 0 ? 0 : Math.floor(slot / root.perPage)
+                        readonly property int local: slot < 0 ? 0 : slot % root.perPage
+
+                        width: root.cellW
+                        height: root.cellH
+                        x: pageIdx * content.width + (content.width - root.cols * root.cellW) / 2 + (local % root.cols) * root.cellW
+                        y: content.gridTop + Math.floor(local / root.cols) * root.cellH
+                        readonly property bool onScreen: slot >= 0 && pageIdx >= content.firstShown
+                                                         && pageIdx <= content.lastShown
+                        readonly property bool wanted: onScreen || (slot >= 0 && slot < content.warmSlots)
+                        property bool loaded: false
+                        onWantedChanged: if (wanted) loaded = true
+                        visible: slot >= 0 && (onScreen || loaded)
+
+                        Component.onCompleted: {
+                            if (wanted)
+                                loaded = true;
+                            Qt.callLater(content.relayout);
+                        }
+
+                        // Hover "pop": spring scale with a little overshoot, a 4px lift and a
+                        // deeper shadow. Suppressed while the grid is being dragged.
+                        HoverHandler {
+                            id: hover
+                        }
+                        readonly property bool popped: (hover.hovered && !pageDrag.active)
+                                                       || root.menuRow === cell.row
+
+                        Kirigami.Icon {
+                            id: appIcon
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            y: 4
+                            width: root.iconSize
+                            height: width
+                            source: cell.loaded ? model.decoration : ""
+                            scale: tap.pressed ? 0.93 : (cell.popped ? 1.1 : 1.0)
+                            Behavior on scale {
+                                SpringAnimation {
+                                    spring: 4.5
+                                    damping: 0.3
+                                    epsilon: 0.001
+                                }
+                            }
+                            transform: Translate {
+                                y: cell.popped ? -4 : 0
+                                Behavior on y {
+                                    SpringAnimation {
+                                        spring: 4.5
+                                        damping: 0.32
+                                        epsilon: 0.05
+                                    }
+                                }
+                            }
+                            layer.enabled: true
+                            layer.effect: MultiEffect {
+                                shadowEnabled: true
+                                shadowColor: "#000000"
+                                shadowOpacity: (root.dark ? 0.32 : 0.22) + (cell.popped ? 0.1 : 0)
+                                shadowVerticalOffset: cell.popped ? 11 : 6
+                                shadowBlur: cell.popped ? 0.8 : 0.5
+                                Behavior on shadowOpacity {
+                                    NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
+                                }
+                                Behavior on shadowVerticalOffset {
+                                    NumberAnimation { duration: 220; easing.type: Easing.OutCubic }
+                                }
+                                Behavior on shadowBlur {
+                                    NumberAnimation { duration: 220; easing.type: Easing.OutCubic }
+                                }
+                            }
+                        }
+
+                        Text {
+                            anchors.top: appIcon.bottom
+                            anchors.topMargin: 8
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            width: parent.width - 8
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.Wrap
+                            maximumLineCount: 2
+                            elide: Text.ElideRight
+                            text: cell.name
+                            color: root.textColor
+                            font.pixelSize: 13
+                        }
+
+                        TapHandler {
+                            id: tap
+                            acceptedButtons: Qt.LeftButton
+                            onTapped: {
+                                root.allApps.trigger(cell.row, "", null);
+                                launchpad.visible = false;
+                            }
+                        }
+                        TapHandler {
+                            acceptedButtons: Qt.RightButton
+                            onTapped: eventPoint => root.openContextMenu(cell, eventPoint.position.x,
+                                eventPoint.position.y, cell.row, model.hasActionList ? model.actionList : [], model.url)
+                        }
+                    }
+                }
+            }
+
+            // Page dots: current 0.9, others 0.35.
+            Row {
+                anchors.horizontalCenter: parent.horizontalCenter
+                y: content.height - 96
+                spacing: 10
+                visible: content.pageCount > 1
+
+                Repeater {
+                    model: content.pageCount
+
+                    Rectangle {
+                        required property int index
+                        width: 8
+                        height: 8
+                        radius: 4
+                        color: root.textColor
+                        opacity: index === content.page ? 0.9 : 0.35
+
+                        TapHandler {
+                            onTapped: content.setPage(parent.index)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

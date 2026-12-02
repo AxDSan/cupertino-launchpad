@@ -1,0 +1,8 @@
+[Unit]
+Description=Repair icons for apps installed by Leenx Installer
+
+[Service]
+Type=oneshot
+# Launchers are written before their icon payload is unpacked; let that settle.
+ExecStartPre=/usr/bin/sleep 3
+ExecStart=%h/.local/bin/leenx-fix-icons --apply

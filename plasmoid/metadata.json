@@ -1,0 +1,21 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Cupertino"
+            }
+        ],
+        "Category": "Application Launchers",
+        "Description": "Full-screen app launchpad, like Launchpad",
+        "Icon": "cupertino-launchpad",
+        "Id": "org.cupertino.launchpad",
+        "License": "GPL-2.0-or-later",
+        "Name": "Launchpad",
+        "Version": "2.2"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-Provides": [
+        "org.kde.plasma.launchermenu"
+    ]
+}

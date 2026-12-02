@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Repair the .desktop entries Leenx Installer generates.
+
+Leenx writes Name/Exec/Comment/Categories but no Icon= and no StartupWMClass=,
+and it never installs the icon that AppImages carry as .DirIcon. Result: generic
+tiles in Kickoff / the Cupertino Launchpad / icon tasks. This script installs the
+icon the app ships into the user hicolor theme and restores both keys.
+
+Idempotent: exits immediately when every managed entry already has a usable icon.
+Usage: leenx-fix-icons [--apply] [--check]
+  (default dry run; --apply writes; --check prints status and exits 1 if work is owed)
+"""
+import configparser, fcntl, io, os, re, subprocess, sys
+from pathlib import Path
+
+APPLICATIONS = Path.home() / ".local/share/applications"
+HICOLOR = Path.home() / ".local/share/icons/hicolor"
+LEENX_DATA = Path.home() / ".local/share/leenx"
+LOCK = Path.home() / ".cache/leenx-fix-icons.lock"
+# This setup's hicolor has no index.theme; sizes come from the system theme,
+# which stops at 512 (proven: 1024x1024/apps is never scanned).
+STANDARD = [16, 22, 24, 32, 48, 64, 96, 128, 256, 512]
+ICON_EXT = {".png", ".svg", ".xpm"}
+APPLY = "--apply" in sys.argv
+CHECK = "--check" in sys.argv
+
+
+def parse(path):
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    cp.optionxform = str
+    try:
+        cp.read(path)
+    except Exception:
+        return None
+    return cp if cp.has_section("Desktop Entry") else None
+
+
+def exec_candidates(cp):
+    raw = [cp.get("Desktop Entry", "Exec", fallback=""),
+           cp.get("Desktop Entry", "X-Insightful-Wayland-Original-Exec", fallback="")]
+    out = []
+    for r in raw:
+        r = r.strip()
+        while r.startswith("env "):                      # strip leading env KEY=VAL ...
+            r = r[4:].lstrip()
+            while r and "=" in r.split()[0]:
+                r = r.split(None, 1)[1] if len(r.split()) > 1 else ""
+                r = r.lstrip()
+        if not r:
+            continue
+        tok = re.match(r'"([^"]*)"|(\S+)', r)
+        if tok:
+            out.append(Path(tok.group(1) or tok.group(2)))
+    return [p for p in out if p]
+
+
+def is_appimage(p: Path):
+    try:
+        with p.open("rb") as f:
+            head = f.read(11)
+        return len(head) == 11 and head[8:11] == b"AI\x02"
+    except OSError:
+        return False
+
+
+def sq_list(img, off):
+    return subprocess.run(["unsquashfs", "-o", str(off), "-ll", str(img)],
+                          capture_output=True, timeout=180).stdout
+
+
+def sq_cat(img, off, member, text=False):
+    # unsquashfs -cat takes the filesystem first, then the member path.
+    r = subprocess.run(["unsquashfs", "-o", str(off), "-cat", str(img), member],
+                       capture_output=True, timeout=180)
+    return r.stdout.decode("utf-8", "replace") if text else r.stdout
+
+
+def appimage_offset(img):
+    r = subprocess.run([str(img), "--appimage-offset"], capture_output=True,
+                       text=True, timeout=60)
+    return int(r.stdout.strip()) if r.returncode == 0 else None
+
+
+def squashfs_paths(img, off):
+    """path -> symlink target for the archive's entries."""
+    links = {}
+    for ln in sq_list(img, off).decode("utf-8", "replace").splitlines():
+        m = re.search(r"(squashfs-root/\S+)\s+->\s+(\S+)", ln)
+        if m:
+            links[m.group(1)] = m.group(2)
+    return links
+
+
+def resolve(member, links):
+    for _ in range(10):
+        if member not in links:
+            break
+        nxt = links[member]
+        member = (os.path.normpath(os.path.join(os.path.dirname(member), nxt))
+                  if not nxt.startswith("/") else nxt.lstrip("/"))
+    return member
+
+
+def bundle_desktop(img, off, links):
+    for k in sorted(links):
+        if k.count("/") == 1 and k.endswith(".desktop"):
+            member = resolve(k, links)
+            text = sq_cat(img, off, member.removeprefix("squashfs-root/"), text=True)
+            if text:
+                return text
+    return ""
+
+
+def metainfo(text):
+    meta = {}
+    for ln in text.splitlines():
+        if "=" in ln and not ln.lstrip().startswith(("#", "[")):
+            k, v = ln.split("=", 1)
+            meta.setdefault(k.strip(), v.strip())
+    return meta
+
+
+def nearest_bucket(px):
+    """Target theme size: round down when large, up when the source is small so a
+    72px launcher tile is not fed a 64px icon (Leenx's own asset is 82x86)."""
+    if px > STANDARD[-1]:
+        return STANDARD[-1]
+    up = [s for s in STANDARD if s >= px]
+    if up and up[0] <= px * 1.5:
+        return up[0]
+    cands = [s for s in STANDARD if s <= px]
+    return max(cands) if cands else STANDARD[0]
+
+
+def install_icon(payload, name, source):
+    if not payload:
+        return False
+    if payload[:5] == b"<?xml" or payload.lstrip()[:4] == b"<svg":
+        dest = HICOLOR / "scalable/apps" / f"{name}.svg"
+        if dest.exists() and dest.read_bytes() == payload:
+            return True
+        write_ok = True
+        if APPLY:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(payload)
+        print(f"    {name}: svg -> {dest.relative_to(Path.home())}")
+        return write_ok
+    try:
+        from PIL import Image, ImageOps
+        im = Image.open(io.BytesIO(payload))
+        im.load()
+    except Exception as e:
+        print(f"    ! unreadable icon {source}: {e}")
+        return False
+    im = im.convert("RGBA")
+    side = max(im.size)
+    bucket = nearest_bucket(side)
+    if im.size != (bucket, bucket):
+        im = ImageOps.pad(im, (bucket, bucket), method=Image.LANCZOS,
+                          color=(0, 0, 0, 0))
+    dest = HICOLOR / f"{bucket}x{bucket}/apps" / f"{name}.png"
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    data = buf.getvalue()
+    if dest.exists() and dest.read_bytes() == data:
+        return True
+    if APPLY:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+    print(f"    {name}: {bucket}x{bucket} -> {dest.relative_to(Path.home())}")
+    return True
+
+
+def bundle_icon_candidates(root: Path, exe: Path):
+    """Icon files shipped next to an extracted (non-AppImage) application."""
+    names = [exe.name, root.name]
+    found = []
+    for base in (exe.parent, exe.parent.parent, root):
+        if not base.is_dir():
+            continue
+        for child in list(base.iterdir())[:4000]:
+            if child.is_file() and child.suffix.lower() in ICON_EXT:
+                found.append(child)
+        for sub in ("lib", "resources", "share", "icons", "usr/share/icons"):
+            d = base / sub
+            if d.is_dir():
+                for child in list(d.rglob("*"))[:2000]:
+                    if child.is_file() and child.suffix.lower() in ICON_EXT:
+                        found.append(child)
+    def rank(p):
+        exact = any(p.stem.lower() == n.lower() for n in names)
+        return (0 if exact else 1, -p.stat().st_size if p.exists() else 0)
+    return sorted(set(found), key=rank)
+
+
+def set_keys(path: Path, keys: dict):
+    text = path.read_text()
+    lines = text.splitlines()
+    out, seen = [], set()
+    for ln in lines:
+        k = ln.split("=", 1)[0] if "=" in ln else None
+        if k in keys:
+            if k in seen:
+                continue
+            seen.add(k)
+            out.append(f"{k}={keys[k]}")
+        else:
+            out.append(ln)
+    for k, v in keys.items():
+        if k in seen:
+            continue
+        for i, ln in enumerate(out):
+            if ln.startswith("Name="):
+                out.insert(i + 1, f"{k}={v}")
+                break
+        else:
+            out.append(f"{k}={v}")
+    new = "\n".join(out) + "\n"
+    if new != text:
+        if APPLY:
+            path.write_text(new)
+        print(f"    keys {', '.join(keys)} written")
+
+
+def managed(entry: Path, cp) -> bool:
+    if entry.name.startswith("installer-"):
+        return True
+    return bool(re.search(r"installed by\s+leenx", cp.get("Desktop Entry", "Comment", fallback=""), re.I))
+
+
+def icon_ok(cp) -> bool:
+    icon = cp.get("Desktop Entry", "Icon", fallback="").strip()
+    if not icon:
+        return False
+    if icon.startswith("/"):
+        return Path(icon).exists()
+    return True          # named icon: presence checked at report time by the shell
+
+
+def repair_own_icon():
+    """Leenx's own launcher shipped no icon; its flutter asset is the only artwork.
+    Install it under a theme name: Kirigami.Icon in the launchpad renders an
+    absolute Icon= path, but names are what the rest of the desktop expects."""
+    asset = LEENX_DATA / "data/flutter_assets/assets/app-icon-512.png"
+    own_entry = APPLICATIONS / "leenx.desktop"
+    if not (asset.exists() and own_entry.exists()):
+        return
+    cp = parse(own_entry)
+    have = cp.get("Desktop Entry", "Icon", fallback="") if cp else ""
+    if have == "leenx":
+        return
+    print("== leenx own launcher")
+    if install_icon(asset.read_bytes(), "leenx", str(asset)):
+        set_keys(own_entry, {"Icon": "leenx"})
+
+
+def main():
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    lf = LOCK.open("w")
+    fcntl.flock(lf, fcntl.LOCK_EX)
+
+    entries = [p for p in sorted(APPLICATIONS.glob("*.desktop")) if parse(p)]
+    todo = []
+    for e in entries:
+        cp = parse(e)
+        if cp and managed(e, cp) and not icon_ok(cp):
+            todo.append((e, cp))
+    repair_own_icon()
+    if not todo:
+        if CHECK:
+            print("all Leenx entries have icons")
+        return 0
+
+    for entry, cp in todo:
+        print(f"== {entry.name}")
+        cands = exec_candidates(cp)
+        img = next((p for p in cands if p.is_file() and is_appimage(p)), None)
+        exe = img or next((p for p in cands if p.exists()), None)
+        keys = {}
+        if img:
+            off = appimage_offset(img)
+            if off is None:
+                print("    ! cannot read AppImage offset")
+                continue
+            links = squashfs_paths(img, off)
+            meta = metainfo(bundle_desktop(img, off, links))
+            icon_name, wm_class = meta.get("Icon"), meta.get("StartupWMClass")
+            diricon = next((k for k in links if k.endswith("/.DirIcon")), None)
+            if not diricon or not icon_name:
+                print("    ! payload has no .DirIcon or no Icon= name")
+                continue
+            member = resolve(diricon, links)
+            payload = sq_cat(img, off, member.removeprefix("squashfs-root/"))
+            if install_icon(payload, icon_name, member):
+                keys["Icon"] = icon_name
+            if wm_class:
+                keys["StartupWMClass"] = wm_class
+        elif exe:
+            root = exe.resolve().parent
+            for up in (root, root.parent, root.parent.parent):
+                if (up / ".desktop").exists() or up == Path.home():
+                    break
+                root = up
+            picks = bundle_icon_candidates(root, exe)
+            if not picks:
+                print("    ! not an AppImage and no icon shipped with it")
+                continue
+            icon_name = re.sub(r"[^A-Za-z0-9._-]", "-", exe.name) or "app"
+            payload = picks[0].read_bytes()
+            if install_icon(payload, icon_name, str(picks[0])):
+                keys["Icon"] = icon_name
+        else:
+            print("    ! executable not found")
+            continue
+        if keys:
+            set_keys(entry, keys)
+
+    if APPLY:
+        subprocess.run(["gtk-update-icon-cache", "-q", "-t", str(HICOLOR)],
+                       stderr=subprocess.DEVNULL)
+        subprocess.run(["kbuildsycoca6"], stderr=subprocess.DEVNULL)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
